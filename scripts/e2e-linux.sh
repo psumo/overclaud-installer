@@ -93,6 +93,33 @@ echo "--- v1.4.1: device check (not signed in to Claude here)"
 overclaud doctor --device </dev/null | tee /tmp/device.txt
 grep -q "Settings location" /tmp/device.txt && grep -q "not signed in" /tmp/device.txt && pass "device check runs and reports the missing sign-in" || fail "device check output"
 
+echo "--- v1.4.2: usage guard and idle reset"
+grep -q 'usage-guard.py' ~/.claude/settings.json && grep -q 'idle-reset.py' ~/.claude/settings.json && pass "usage guard and idle reset registered" || fail "v1.4.2 hooks not registered"
+python3 - <<'PY' && pass "usage guard blocks an Opus builder from an Opus session, leaves ordinary tools alone" || fail "usage guard behaviour"
+import json, os, subprocess, sys, tempfile
+hook = os.path.expanduser("~/.claude/hooks/scripts/usage-guard.py")
+t = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+t.write(json.dumps({"type": "assistant", "timestamp": "2026-10-29T12:00:00Z", "message": {
+    "id": "m1", "model": "claude-opus-5-5", "content": [],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 59999}}}) + "\n")
+t.close()
+def run(ev):
+    return subprocess.run([sys.executable, hook], input=json.dumps(ev), capture_output=True, text=True, timeout=10)
+base = {"hook_event_name": "PreToolUse", "session_id": "s1", "transcript_path": t.name, "cwd": "/tmp"}
+r = run({**base, "tool_name": "Agent", "tool_input": {
+    "description": "Builder C: fix ledger items", "prompt": "x", "subagent_type": "builder", "model": "opus"}})
+assert r.returncode == 2 and "BLOCKED" in r.stderr, (r.returncode, r.stderr)
+r = run({**base, "tool_name": "Bash", "tool_input": {"command": "ls"}})
+assert r.returncode == 0 and not r.stdout.strip(), (r.returncode, r.stdout, r.stderr)
+PY
+printf '{"hook_event_name":"SessionStart","session_id":"s1","source":"startup","cwd":"/tmp","transcript_path":"/tmp/none.jsonl"}' \
+  | python3 ~/.claude/hooks/scripts/idle-reset.py >/dev/null && pass "idle reset hook runs" || fail "idle reset hook"
+python3 - <<'PY' && pass "policy file does not switch computer use on" || fail "policy file"
+import json, os
+r = json.load(open(os.path.expanduser("~/.claude/policy-limits.json"))).get("restrictions", {})
+assert "allow_computer_use" not in r, r
+PY
+
 echo "--- customer edit survives an update"
 echo "my own note" >> ~/.claude/rules/common/common-testing.md
 switch r2
